@@ -147,10 +147,10 @@ process_file() {
     debug "Processing ${file}."
 
     if [[ -s ${file} ]]; then
-        sqlite-utils insert "${GLOBALS[RESULTS_DB]}" results "${file}" 2>>"${GLOBALS[ERRORS_FILE]}"
+        sqlite-utils upsert "${GLOBALS[RESULTS_DB]}" results "${file}" --pk=timestamp --pk=source 2>>"${GLOBALS[ERRORS_FILE]}"
 
         if [ $? -eq 0 ]; then
-            mv "${file}" "${GLOBALS[PROCESSED_DIR]}"
+            mv -f "${file}" "${GLOBALS[PROCESSED_DIR]}"
         fi
     else
         echo "Removing zero byte file: ${file}" >>"${GLOBALS[ERRORS_FILE]}"

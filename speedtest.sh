@@ -13,6 +13,7 @@ OPTIONS
 -h        show help
 -o        run Ookla speed test
 -r dir    use <dir> as output directory
+-x ids    comma-separated list of server IDs to exclude from Ookla speed test
 
 EXAMPLES
 ========
@@ -33,8 +34,9 @@ init_globals() {
         [BYTE_TO_MEGABIT]=0.000008
         [ERRORS_FILE]='' # -r
         [TIMESTAMP]=$(date "+%Y%m%d-%H%M%S")
-        [RAW_RESULTS_FILE]='' # -r
-        [RESULTS_FILE]=''     # -r
+        [RAW_RESULTS_FILE]=''  # -r
+        [RESULTS_FILE]=''      # -r
+        [OOKLA_EXCLUDE_IDS]='' # -x
     )
 }
 
@@ -65,7 +67,7 @@ process_options() {
 
     [[ $# -eq 0 ]] && usage
 
-    while getopts ":cdhor:" o; do
+    while getopts ":cdhor:x:" o; do
         case "${o}" in
         c)
             if [[ -n ${GLOBALS[SOURCE]} ]]; then
@@ -92,7 +94,7 @@ process_options() {
                 GLOBALS[SOURCE]='Ookla'
 
                 # shellcheck disable=SC2016
-                GLOBALS[JQ_FILTER]=$(printf '( %s | tonumber ) as $byteToMbit | { source: "Ookla", timestamp: .timestamp, ping: .ping.latency, download: ( .download.bandwidth * $byteToMbit ), upload: ( .upload.bandwidth * $byteToMbit ) }' "${GLOBALS[BYTE_TO_MEGABIT]}")
+                GLOBALS[JQ_FILTER]=$(printf '( %s | tonumber ) as $byteToMbit | { source: "Ookla", timestamp: .timestamp, ping: .ping.latency, download: ( .download.bandwidth * $byteToMbit ), upload: ( .upload.bandwidth * $byteToMbit ), server_name: .server.name, server_location: .server.location }' "${GLOBALS[BYTE_TO_MEGABIT]}")
 
                 debug "Performing speed test via Ookla."
             fi
@@ -112,6 +114,12 @@ process_options() {
             fi
 
             set_filenames "${results_dir}"
+            ;;
+
+        x)
+            GLOBALS[OOKLA_EXCLUDE_IDS]=${OPTARG}
+
+            debug "Excluding Ookla server IDs: ${GLOBALS[OOKLA_EXCLUDE_IDS]}"
             ;;
 
         h | *)
@@ -149,6 +157,9 @@ dependency_check() {
     local -a dependencies=(
         'cat'
         'jq'
+        'mkdir'
+        'realpath'
+        'awk'
     )
 
     case ${GLOBALS[SOURCE]} in
@@ -166,6 +177,69 @@ dependency_check() {
     done
 }
 
+run_ookla_speedtest() {
+    local server_list
+    local server_id_list
+    local server_id
+    local excluded_id
+    local candidate_id
+    local is_excluded
+    local server_index
+    local -a excluded_ids=()
+    local -a candidate_ids=()
+
+    if [[ -n ${GLOBALS[OOKLA_EXCLUDE_IDS]} ]]; then
+        IFS=',' read -r -a excluded_ids <<<"${GLOBALS[OOKLA_EXCLUDE_IDS]}"
+    fi
+
+    for excluded_id in "${excluded_ids[@]}"; do
+        if [[ ! ${excluded_id} =~ ^[0-9]+$ ]]; then
+            printf 'Invalid Ookla server ID exclusion: %s\n' "${excluded_id}" >>"${GLOBALS[ERRORS_FILE]}"
+            return 1
+        fi
+    done
+
+    if ! server_list=$(speedtest --servers); then
+        printf 'Unable to retrieve the Ookla server list.\n' >>"${GLOBALS[ERRORS_FILE]}"
+        return 1
+    fi
+
+    server_id_list=$(awk '$1 ~ /^[0-9]+$/ { print $1 }' <<<"${server_list}")
+
+    debug "Available Ookla servers: ${server_list}"
+
+    while read -r candidate_id; do
+        [[ -z ${candidate_id} ]] && continue
+
+        is_excluded='false'
+        for excluded_id in "${excluded_ids[@]}"; do
+            if [[ ${candidate_id} == "${excluded_id}" ]]; then
+                is_excluded='true'
+                break
+            fi
+        done
+
+        if [[ ${is_excluded} == 'false' ]]; then
+            candidate_ids+=("${candidate_id}")
+        fi
+    done <<<"${server_id_list}"
+
+    if [[ ${#candidate_ids[@]} -eq 0 ]]; then
+        printf 'No Ookla servers remain after applying exclusions.\n' >>"${GLOBALS[ERRORS_FILE]}"
+        return 1
+    fi
+
+    server_index=$((RANDOM % ${#candidate_ids[@]}))
+    server_id=${candidate_ids[$server_index]}
+
+    debug "Selected Ookla server ID: ${server_id}"
+
+    speedtest --server-id="${server_id}" \
+        --format=json \
+        --accept-license \
+        --accept-gdpr >"${GLOBALS[RAW_RESULTS_FILE]}" 2>>"${GLOBALS[ERRORS_FILE]}"
+}
+
 run_speedtest() {
     case ${GLOBALS[SOURCE]} in
     Cloudflare)
@@ -173,9 +247,7 @@ run_speedtest() {
         ;;
 
     Ookla)
-        speedtest --format=json \
-            --accept-license \
-            --accept-gdpr >"${GLOBALS[RAW_RESULTS_FILE]}" 2>>"${GLOBALS[ERRORS_FILE]}"
+        run_ookla_speedtest
         ;;
     esac
 }
