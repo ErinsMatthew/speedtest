@@ -13,7 +13,6 @@ OPTIONS
 -h        show help
 -o        run Ookla speed test
 -r dir    use <dir> as output directory
--x ids    comma-separated list of server IDs to exclude from Ookla speed test
 
 EXAMPLES
 ========
@@ -34,9 +33,10 @@ init_globals() {
         [BYTE_TO_MEGABIT]=0.000008
         [ERRORS_FILE]='' # -r
         [TIMESTAMP]=$(date "+%Y%m%d-%H%M%S")
+        [RUN_ID]=$$
         [RAW_RESULTS_FILE]=''  # -r
         [RESULTS_FILE]=''      # -r
-        [OOKLA_EXCLUDE_IDS]='' # -x
+        [RESULTS_DB]=''
     )
 }
 
@@ -51,12 +51,15 @@ set_filenames() {
 
     results_dir=$1
 
-    mkdir -p "${results_dir}/errors"
-    mkdir -p "${results_dir}/raw"
+    if ! mkdir -p "${results_dir}/errors" "${results_dir}/raw"; then
+        printf 'Unable to create speedtest output directories under %s\n' "${results_dir}" >/dev/stderr
+        exit 1
+    fi
 
     GLOBALS[ERRORS_FILE]=${results_dir}/errors/speedtest.txt
-    GLOBALS[RAW_RESULTS_FILE]=${results_dir}/raw/results-${GLOBALS[TIMESTAMP]}.json
-    GLOBALS[RESULTS_FILE]=${results_dir}/results-${GLOBALS[TIMESTAMP]}.json
+    GLOBALS[RAW_RESULTS_FILE]=${results_dir}/raw/results-${GLOBALS[TIMESTAMP]}-${GLOBALS[RUN_ID]}.json
+    GLOBALS[RESULTS_FILE]=${results_dir}/results-${GLOBALS[TIMESTAMP]}-${GLOBALS[RUN_ID]}.json
+    GLOBALS[RESULTS_DB]=${results_dir}/speedtest.db
 
     debug "Set base directory to '${results_dir}'."
 }
@@ -67,7 +70,7 @@ process_options() {
 
     [[ $# -eq 0 ]] && usage
 
-    while getopts ":cdhor:x:" o; do
+    while getopts ":cdhor:" o; do
         case "${o}" in
         c)
             if [[ -n ${GLOBALS[SOURCE]} ]]; then
@@ -75,7 +78,7 @@ process_options() {
             else
                 GLOBALS[SOURCE]='Cloudflare'
 
-                GLOBALS[JQ_FILTER]='{ source: "Cloudflare", timestamp: .version.time | todate, ping: .latency_ms.value, download: .["90th_percentile_download_speed"].value, upload: .["90th_percentile_upload_speed"].value }'
+                GLOBALS[JQ_FILTER]='{ source: "Cloudflare", run_id: $run_id, timestamp: .version.time | todate, ping: .latency_ms.value, download: .["90th_percentile_download_speed"].value, upload: .["90th_percentile_upload_speed"].value }'
 
                 debug "Performing speed test via Cloudflare."
             fi
@@ -94,7 +97,7 @@ process_options() {
                 GLOBALS[SOURCE]='Ookla'
 
                 # shellcheck disable=SC2016
-                GLOBALS[JQ_FILTER]=$(printf '( %s | tonumber ) as $byteToMbit | { source: "Ookla", timestamp: .timestamp, ping: .ping.latency, download: ( .download.bandwidth * $byteToMbit ), upload: ( .upload.bandwidth * $byteToMbit ), server_name: .server.name, server_location: .server.location }' "${GLOBALS[BYTE_TO_MEGABIT]}")
+                GLOBALS[JQ_FILTER]=$(printf '( %s | tonumber ) as $byteToMbit | { source: "Ookla", run_id: $run_id, timestamp: .timestamp, ping: .ping.latency, download: ( .download.bandwidth * $byteToMbit ), upload: ( .upload.bandwidth * $byteToMbit ), server_id: (.server.id | tostring), server_name: .server.name, server_location: .server.location }' "${GLOBALS[BYTE_TO_MEGABIT]}")
 
                 debug "Performing speed test via Ookla."
             fi
@@ -108,18 +111,12 @@ process_options() {
             if [[ ! -d ${results_dir} ]]; then
                 echo "Base directory is not actually a directory." >/dev/stderr
 
-                exit
+                exit 1
             else
                 results_dir=$(realpath "${results_dir}")
             fi
 
             set_filenames "${results_dir}"
-            ;;
-
-        x)
-            GLOBALS[OOKLA_EXCLUDE_IDS]=${OPTARG}
-
-            debug "Excluding Ookla server IDs: ${GLOBALS[OOKLA_EXCLUDE_IDS]}"
             ;;
 
         h | *)
@@ -139,6 +136,10 @@ set_defaults() {
     if [[ -z ${GLOBALS[ERRORS_FILE]} || -z ${GLOBALS[RAW_RESULTS_FILE]} || -z ${GLOBALS[RESULTS_FILE]} ]]; then
         set_filenames '/home/speedtest/results'
     fi
+
+    if [[ -z ${GLOBALS[RESULTS_DB]} ]]; then
+        GLOBALS[RESULTS_DB]='/home/speedtest/results/speedtest.db'
+    fi
 }
 
 check_for_dependency() {
@@ -147,7 +148,7 @@ check_for_dependency() {
     if ! command -v "$1" &>/dev/null; then
         printf 'Dependency %s is missing.\n' "$1" >/dev/stderr
 
-        exit
+        exit 1
     fi
 }
 
@@ -159,7 +160,6 @@ dependency_check() {
         'jq'
         'mkdir'
         'realpath'
-        'awk'
     )
 
     case ${GLOBALS[SOURCE]} in
@@ -168,7 +168,7 @@ dependency_check() {
         ;;
 
     Ookla)
-        dependencies+=('speedtest')
+        dependencies+=('speedtest' 'sqlite3')
         ;;
     esac
 
@@ -178,59 +178,30 @@ dependency_check() {
 }
 
 run_ookla_speedtest() {
-    local server_list
-    local server_id_list
     local server_id
-    local excluded_id
-    local candidate_id
-    local is_excluded
-    local server_index
-    local -a excluded_ids=()
-    local -a candidate_ids=()
 
-    if [[ -n ${GLOBALS[OOKLA_EXCLUDE_IDS]} ]]; then
-        IFS=',' read -r -a excluded_ids <<<"${GLOBALS[OOKLA_EXCLUDE_IDS]}"
-    fi
-
-    for excluded_id in "${excluded_ids[@]}"; do
-        if [[ ! ${excluded_id} =~ ^[0-9]+$ ]]; then
-            printf 'Invalid Ookla server ID exclusion: %s\n' "${excluded_id}" >>"${GLOBALS[ERRORS_FILE]}"
-            return 1
-        fi
-    done
-
-    if ! server_list=$(speedtest --servers); then
-        printf 'Unable to retrieve the Ookla server list.\n' >>"${GLOBALS[ERRORS_FILE]}"
+    if [[ ! -r ${GLOBALS[RESULTS_DB]} ]]; then
+        printf 'Results database is missing or unreadable: %s\n' "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
         return 1
     fi
 
-    server_id_list=$(awk '$1 ~ /^[0-9]+$/ { print $1 }' <<<"${server_list}")
-
-    debug "Available Ookla servers: ${server_list}"
-
-    while read -r candidate_id; do
-        [[ -z ${candidate_id} ]] && continue
-
-        is_excluded='false'
-        for excluded_id in "${excluded_ids[@]}"; do
-            if [[ ${candidate_id} == "${excluded_id}" ]]; then
-                is_excluded='true'
-                break
-            fi
-        done
-
-        if [[ ${is_excluded} == 'false' ]]; then
-            candidate_ids+=("${candidate_id}")
-        fi
-    done <<<"${server_id_list}"
-
-    if [[ ${#candidate_ids[@]} -eq 0 ]]; then
-        printf 'No Ookla servers remain after applying exclusions.\n' >>"${GLOBALS[ERRORS_FILE]}"
+    if ! server_id=$(sqlite3 "${GLOBALS[RESULTS_DB]}" "
+        SELECT s.server_id
+        FROM servers AS s
+        JOIN sources AS src ON src.source_id = s.source_id
+        WHERE src.source_name = 'Ookla'
+          AND s.excluded = 'N'
+        ORDER BY RANDOM()
+        LIMIT 1;
+    " 2>>"${GLOBALS[ERRORS_FILE]}"); then
+        printf 'Unable to select an Ookla server from database: %s\n' "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
         return 1
     fi
 
-    server_index=$((RANDOM % ${#candidate_ids[@]}))
-    server_id=${candidate_ids[$server_index]}
+    if [[ -z ${server_id} ]]; then
+        printf 'No non-excluded Ookla servers found in database: %s\n' "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
+        return 1
+    fi
 
     debug "Selected Ookla server ID: ${server_id}"
 
@@ -259,9 +230,9 @@ format_response() {
 
     if [[ ${error_code} -ne 0 ]]; then
         # insert zeros if failed
-        echo "{\"source\":\"Script\",\"timestamp\":\"${GLOBALS[TIMESTAMP]}\",\"ping\":null,\"download\":0,\"upload\":0}" >"${GLOBALS[RESULTS_FILE]}"
+        echo "{\"source\":\"Script\",\"run_id\":\"${GLOBALS[RUN_ID]}\",\"timestamp\":\"${GLOBALS[TIMESTAMP]}\",\"ping\":null,\"download\":0,\"upload\":0}" >"${GLOBALS[RESULTS_FILE]}"
     else
-        jq "${GLOBALS[JQ_FILTER]}" "${GLOBALS[RAW_RESULTS_FILE]}" >"${GLOBALS[RESULTS_FILE]}" 2>>"${GLOBALS[ERRORS_FILE]}"
+        jq --arg run_id "${GLOBALS[RUN_ID]}" "${GLOBALS[JQ_FILTER]}" "${GLOBALS[RAW_RESULTS_FILE]}" >"${GLOBALS[RESULTS_FILE]}" 2>>"${GLOBALS[ERRORS_FILE]}"
     fi
 }
 
@@ -284,7 +255,7 @@ main() {
         error_code=$?
 
         if [[ ${error_code} -ne 0 ]]; then
-            printf '%s: There was an error running speed test for %s.\r\nTry %d: Error Code: %s' "${GLOBALS[TIMESTAMP]}" "${GLOBALS[SOURCE]}" "${i}" "${error_code}" >>"${GLOBALS[ERRORS_FILE]}"
+            printf '%s: There was an error running speed test for %s.\nTry %d:\nError Code: %s\n' "${GLOBALS[TIMESTAMP]}" "${GLOBALS[SOURCE]}" "${i}" "${error_code}" >>"${GLOBALS[ERRORS_FILE]}"
 
             if [[ $i -lt ${GLOBALS[MAX_TRIES]} ]]; then
                 # wait RETRY_DELAY seconds and fall through to retry

@@ -1,53 +1,349 @@
 # speedtest
 
-Run and process Internet speed tests.
+Shell utilities for running, processing, and archiving Internet speed tests
+from Ookla and Cloudflare.
 
-## Overview
+## Workflow
 
-This script will run and process speed tests using popular services such as
-Ookla and Cloudflare.
+1. `speedtest.sh` runs a test and writes normalized JSON plus the raw provider
+   response.
+2. `process-results.sh` imports normalized JSON files into a SQLite database.
+3. `archive-results.sh` moves old processed and raw JSON files into monthly,
+   gzip-compressed tar archives.
+4. `update-servers.sh` refreshes the Ookla server catalog used by the database.
 
-## Execution
+The runner scripts combine steps 1 and 2:
 
-To execute this script, run the following commands once the
-dependencies are installed:
+- `run-and-process-speedtest.sh` runs Ookla, excluding servers marked `Y` in the
+  `servers` table.
+- `run-and-process-cloudflare-speedtest.sh` runs Cloudflare.
+
+## Usage
+
+Run a single test and write its output to the current directory:
 
 ```sh
-# list possible options and help
-$ speedtest.sh -h
-$ process-results.sh -h
-$ archive-results.sh -h
-
-# run Ookla speed test and output to the current directory
-$ speedtest.sh -o -r .
-
-# process speed test results in current directory
-$ process-results.sh -r .
-
-# archive results in current directory
-$ archive-results.sh -r .
+./speedtest.sh -o -r .
+./speedtest.sh -c -r .
 ```
+
+Process normalized result JSON files from a directory:
+
+```sh
+./process-results.sh -r .
+```
+
+Use an existing or custom SQLite database:
+
+```sh
+./process-results.sh -r /path/to/results -b /path/to/speedtest.db
+```
+
+Archive processed and raw result files:
+
+```sh
+./archive-results.sh -r .
+```
+
+Refresh the Ookla server table using the live server list:
+
+```sh
+./update-servers.sh -b /path/to/speedtest.db
+
+# Or provide captured output instead
+speedtest --servers | ./update-servers.sh -b /path/to/speedtest.db
+./update-servers.sh -f servers.txt -b /path/to/speedtest.db
+```
+
+Print options and examples for a script:
+
+```sh
+./speedtest.sh -h
+./process-results.sh -h
+./archive-results.sh -h
+```
+
+### `speedtest.sh`
+
+```text
+Usage: speedtest.sh [-dh] [-r dir] -c | -o
+
+-c        run the Cloudflare speed test
+-d        output debug information
+-h        show help
+-o        run the Ookla speed test
+-r dir    use dir as the output directory
+```
+Exactly one of `-c` or `-o` is required. For Ookla, automatic server selection
+excludes rows whose `servers.excluded` value is `Y`.
+
+### `process-results.sh`
+
+```text
+Usage: process-results.sh [-dh] [-b file] [-r dir]
+
+-b file   use file as the SQLite output database
+-d        output debug information
+-h        show help
+-r dir    use dir as the results directory
+```
+
+The database defaults to `speedtest.db` in the results directory. A path
+provided with `-b` is used as given; SQLite creates the database if it does not
+exist (its parent directory must already exist).
+
+### `archive-results.sh`
+
+```text
+Usage: archive-results.sh [-dh] [-r dir]
+
+-d        output debug information
+-h        show help
+-r dir    use dir as the results directory
+```
+
+### `update-servers.sh`
+
+```text
+Usage: update-servers.sh [-dh] [-b file] [-f file]
+
+-b file   use file as the SQLite database
+-d        output debug information
+-f file   read speedtest --servers output from file
+-h        show help
+```
+
+When neither `-f` nor piped input is provided, the script runs
+`speedtest --servers`. It defaults to `/home/speedtest/results/speedtest.db`,
+the same database used by `speedtest.sh` when `-r` is omitted. Existing
+`excluded` and `notes` values are preserved during catalog updates.
+
+## Directory layout
+
+Given a results directory, the scripts use these paths:
+
+```text
+<results>/
+  results-YYYYMMDD-HHMMSS-PID.json
+  speedtest.db
+  errors/
+    speedtest.txt
+    process.txt
+    archive.txt
+  raw/
+    results-YYYYMMDD-HHMMSS-PID.json
+  processed/
+    results-YYYYMMDD-HHMMSS-PID.json
+```
+
+- Normalized result JSON is written directly under the results directory.
+- Raw provider JSON is written under `raw/`.
+- Successfully imported JSON files are moved to `processed/`.
+- Empty files are removed and logged rather than imported.
+- Files in `processed/` and `raw/` are archived by year and month as
+  `YYYY-MM.tar.gz`.
+
+## SQLite database
+
+The database contains `sources`, `servers`, `results`, and `missing_period`
+tables. `results.source_id` references `sources.source_id`, and
+`results.server_id` references `servers.server_id`.
+
+### `sources`
+
+```sql
+CREATE TABLE sources (
+    source_id INTEGER PRIMARY KEY,
+    source_name TEXT NOT NULL UNIQUE
+);
+```
+
+| Column | SQLite type | Meaning |
+| --- | --- | --- |
+| `source_id` | `INTEGER` | Stable numeric primary key for a test source. |
+| `source_name` | `TEXT` | Provider name, such as `Ookla`, `Cloudflare`, or `Script`. |
+
+### `servers`
+
+```sql
+CREATE TABLE servers (
+    server_id TEXT PRIMARY KEY,
+    source_id INTEGER NOT NULL,
+    server_name TEXT NOT NULL,
+    server_location TEXT NOT NULL,
+    server_country TEXT,
+    excluded TEXT NOT NULL DEFAULT 'N'
+        CHECK (excluded IN ('Y', 'N')),
+    notes TEXT,
+    FOREIGN KEY (source_id) REFERENCES sources(source_id)
+);
+
+CREATE UNIQUE INDEX servers_source_name_location
+    ON servers (source_id, server_name, server_location);
+```
+
+| Column | SQLite type | Meaning |
+| --- | --- | --- |
+| `server_id` | `TEXT` | Provider-assigned server ID. Historical rows use `legacy-*` IDs until matched by the server updater. |
+| `source_id` | `INTEGER` | Foreign key to `sources.source_id`. |
+| `server_name` | `TEXT` | Provider/server name. |
+| `server_location` | `TEXT` | Server city and region/state. |
+| `server_country` | `TEXT` | Server country. |
+| `excluded` | `TEXT` | `Y` when the server should be excluded, otherwise `N`. |
+| `notes` | `TEXT` | Optional reason or operational note for an excluded server. |
+
+For example, exclude an Ookla server and document why:
+
+```sql
+UPDATE servers
+SET excluded = 'Y',
+    notes = 'Excluded from automated test selection'
+WHERE server_id = '34326';
+```
+
+### `results`
+
+This is the schema maintained by `process-results.sh`. Existing databases are
+migrated to add `run_id` when the processor next runs:
+
+```sql
+CREATE TABLE [results] (
+    [timestamp] TEXT,
+    [ping] FLOAT,
+    [download] FLOAT,
+    [upload] FLOAT,
+    [source_id] INTEGER,
+    [run_id] TEXT NOT NULL DEFAULT '',
+    [server_id] TEXT,
+    FOREIGN KEY (source_id) REFERENCES sources(source_id),
+    FOREIGN KEY (server_id) REFERENCES servers(server_id)
+);
+
+CREATE UNIQUE INDEX a
+    ON results (timestamp, source_id, run_id);
+```
+
+| Column | SQLite type | Meaning |
+| --- | --- | --- |
+| `timestamp` | `TEXT` | Test time. Ookla and Cloudflare JSON use ISO 8601 timestamps; script-generated failure records use `YYYYMMDD-HHMMSS`. |
+| `ping` | `FLOAT` | Ping/latency in milliseconds. It may be `NULL` for a script failure record. |
+| `download` | `FLOAT` | Download throughput in megabits per second. Ookla conversion is bytes per second multiplied by `0.000008`. |
+| `upload` | `FLOAT` | Upload throughput in megabits per second. Ookla conversion is bytes per second multiplied by `0.000008`. |
+| `source_id` | `INTEGER` | Foreign key to `sources.source_id`. |
+| `run_id` | `TEXT` | Process ID identifying the test run; distinguishes simultaneous tests with the same timestamp and source. Older imported records use an empty string. |
+| `server_id` | `TEXT` | Foreign key to `servers.server_id`, or `NULL` for tests without a server. |
+
+The primary identity used for upserts is the combination of `timestamp`,
+`source_id`, and `run_id`. Reprocessing the same result updates an existing
+row, while simultaneous runs remain distinct.
+
+Failure records created by `speedtest.sh` have a zero download/upload value,
+a `NULL` ping, and a `source_id` that resolves to `source_name = "Script"`.
+Their timestamp uses `YYYYMMDD-HHMMSS`; `run_id` distinguishes runs in the same
+second.
+
+Example queries:
+
+```sql
+-- Latest recorded tests
+SELECT r.timestamp, s.source_name, r.ping, r.download, r.upload
+FROM results AS r
+JOIN sources AS s ON s.source_id = r.source_id
+ORDER BY timestamp DESC
+LIMIT 20;
+
+-- Ookla tests by server
+SELECT sv.server_name, sv.server_location, count(*) AS test_count,
+       avg(r.download) AS avg_download_mbps,
+       avg(r.upload) AS avg_upload_mbps
+FROM results AS r
+JOIN sources AS s ON s.source_id = r.source_id
+JOIN servers AS sv ON sv.server_id = r.server_id
+WHERE s.source_name = 'Ookla'
+GROUP BY sv.server_name, sv.server_location
+ORDER BY test_count DESC;
+
+-- Counts and averages by provider
+SELECT s.source_name,
+       count(*) AS test_count,
+       avg(ping) AS avg_ping_ms,
+       avg(download) AS avg_download_mbps,
+       avg(upload) AS avg_upload_mbps
+FROM results AS r
+JOIN sources AS s ON s.source_id = r.source_id
+GROUP BY s.source_name;
+```
+
+### `missing_period`
+
+```sql
+CREATE TABLE [missing_period] (
+    [timestamp] TEXT,
+    PRIMARY KEY (timestamp)
+);
+```
+
+| Column | SQLite type | Meaning |
+| --- | --- | --- |
+| `timestamp` | `TEXT` | Timestamp of a period that has no corresponding result. The column is the table primary key. |
+
+This table is not read or written by the scripts in this repository. It may
+have been used by an external reporting or gap-detection workflow.
+
+## Normalized JSON
+
+`process-results.sh` upserts every non-empty `*.json` file in the selected
+directory. In addition to provider fields, imported JSON should contain these
+keys:
+
+```json
+{
+  "source": "Ookla",
+  "run_id": "12345",
+  "timestamp": "2026-11-28T12:00:00Z",
+  "ping": 12.4,
+  "download": 345.2,
+  "upload": 28.1,
+  "server_id": "34326",
+  "server_name": "Example",
+  "server_location": "Example City"
+}
+```
+
+All numeric values are represented as JSON numbers. `server_name` and
+`server_location` are optional. The processor resolves the JSON `source` value
+to `sources.source_id` and the `server_id` value to `servers.server_id` before
+upserting the row in `results`. For older JSON without `server_id`, the processor
+can match `server_name` and `server_location` to the server catalog. Older JSON
+without `run_id` is imported with an empty run ID.
+
+When pointed at an older database that still has a text `source` column,
+`process-results.sh` creates `sources` and migrates `results` to `source_id`
+before processing JSON files. Missing legacy server columns are migrated as
+`NULL`; migration errors abort the transaction so the previous results remain
+intact.
 
 ## Dependencies
 
-- `cat` - pre-installed with macOS and most Linux distributions
-- `cut` - pre-installed with macOS and most Linux distributions
-- `gpg` - optional; GNU Privacy Guard; install using [Homebrew](https://formulae.brew.sh/formula/gnupg), another package manager, or [manually](https://gnupg.org/)
-- `cfspeedtest` - CloudFlare speed test CLI; install using [Homebrew](https://formulae.brew.sh/formula/openssl@3), another package manager, or [manually](https://www.openssl.org/source/)
-- `date` - specifically GNU date; install via coreutils using [Homebrew](https://formulae.brew.sh/formula/coreutils), another package manager, or [manually](https://www.gnu.org/software/coreutils/)
-- `gunzip` - install via coreutils using [Homebrew](https://formulae.brew.sh/formula/coreutils), another package manager, or [manually](https://www.gnu.org/software/coreutils/)
-- `gzip` - install via coreutils using [Homebrew](https://formulae.brew.sh/formula/coreutils), another package manager, or [manually](https://www.gnu.org/software/coreutils/)
-- `mkdir` - pre-installed with macOS and most Linux distributions
-- `mv` - pre-installed with macOS and most Linux distributions
-- `realpath` - install via coreutils using [Homebrew](https://formulae.brew.sh/formula/coreutils), another package manager, or [manually](https://www.gnu.org/software/coreutils/)
-- `rm` - pre-installed with macOS and most Linux distributions
-- `speedtest` - Ookla speed test CLI; install using [Homebrew](https://formulae.brew.sh/formula/openssl@3), another package manager, or [manually](https://www.openssl.org/source/)
-- `sqlite-utils` - Ookla speed test CLI; install using [Homebrew](https://formulae.brew.sh/formula/sqlite-utils), another package manager, or [manually](https://sqlite-utils.datasette.io/en/stable/installation.html)
-- `tar` - pre-installed with macOS and most Linux distributions
-- `jq` - pre-installed with macOS and most Linux distributions
+- `awk` - text processing
+- `cat`, `mkdir`, `mv`, `rm`, `tar` - usually pre-installed
+- `cfspeedtest` - Cloudflare speed test CLI
+- `gpg` - optional; GNU Privacy Guard
+- `gzip` and `gunzip` - archive compression
+- `jq` - JSON processing
+- `realpath` - GNU or compatible implementation
+- `mktemp` - temporary file creation
+- `sqlite3` - SQLite schema initialization, source lookup, and server catalog updates
+- `sqlite-utils` - SQLite database import/upsert
+- `speedtest` - Ookla speed test CLI and live server-list source
+- GNU `date` - archive month/year extraction
 
-## Platform Support
+On macOS, GNU `date` can be installed with Homebrew coreutils and `sqlite-utils`
+can be installed with its Homebrew package. Some macOS distributions name GNU
+tools with a `g` prefix; the scripts expect `date`, `realpath`, and the
+existing command names to be available on `PATH`.
 
-This script was tested on macOS Sequoia (15.3) using GNU Bash 5.2.37(1),
-but should work on any GNU/Linux system that supports the dependencies
-above.
+## Platform support
+
+The scripts were tested on macOS Sequoia (15.3) with GNU Bash 5.2.37(1).
+They should work on GNU/Linux systems that provide the dependencies above.

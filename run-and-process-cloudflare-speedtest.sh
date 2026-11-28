@@ -2,6 +2,6 @@
 
 set -o nounset
 
-/home/speedtest/bin/speedtest.sh -c
+/home/speedtest/bin/speedtest.sh -c || exit 1
 
-/home/speedtest/bin/process-results.sh
+/home/speedtest/bin/process-results.sh || exit 1

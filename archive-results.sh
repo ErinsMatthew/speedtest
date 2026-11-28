@@ -44,9 +44,10 @@ set_filenames() {
     results_dir=$1
 
     if [[ -d ${results_dir} ]]; then
-        mkdir -p "${results_dir}/errors"
-        mkdir -p "${results_dir}/processed"
-        mkdir -p "${results_dir}/raw"
+        if ! mkdir -p "${results_dir}/errors" "${results_dir}/processed" "${results_dir}/raw"; then
+            printf 'Unable to create archive directories under %s\n' "${results_dir}" >/dev/stderr
+            exit 1
+        fi
     else
         debug "Not making directories as results directory is not valid: ${results_dir}"
     fi
@@ -78,7 +79,7 @@ process_options() {
             if [[ ! -d ${results_dir} ]]; then
                 echo "Base directory is not actually a directory." >/dev/stderr
 
-                exit
+                exit 1
             else
                 results_dir=$(realpath "${results_dir}")
             fi
@@ -107,7 +108,7 @@ check_for_dependency() {
     if ! command -v "$1" &>/dev/null; then
         printf 'Dependency %s is missing.\n' "$1" >/dev/stderr
 
-        exit
+        exit 1
     fi
 }
 
@@ -163,14 +164,21 @@ archive_file() {
         if [[ -f ${compressed_archive_file} ]]; then
             debug "Uncompressing ${compressed_archive_file}"
 
-            gunzip "${compressed_archive_file}"
+            if ! gunzip "${compressed_archive_file}"; then
+                printf 'Unable to decompress archive: %s\n' "${compressed_archive_file}" >>"${GLOBALS[ERRORS_FILE]}"
+                return 1
+            fi
         fi
 
-        # add file to tar.gz archive
-        tar --append --file "${uncompressed_archive_file}" "${file}"
+        if ! tar --append --file "${uncompressed_archive_file}" "${file}"; then
+            printf 'Unable to append %s to archive %s\n' "${file}" "${uncompressed_archive_file}" >>"${GLOBALS[ERRORS_FILE]}"
+            return 1
+        fi
 
-        # remove file
-        rm "${file}"
+        if ! rm "${file}"; then
+            printf 'Unable to remove archived source file: %s\n' "${file}" >>"${GLOBALS[ERRORS_FILE]}"
+            return 1
+        fi
 
         debug "Archived ${file}."
     else
@@ -184,6 +192,9 @@ archive_files() {
     local paths
     local path
     local file
+    local error_code
+
+    error_code=0
 
     paths=("${GLOBALS[PROCESSED_DIR]}" "${GLOBALS[RAW_DIR]}")
 
@@ -198,12 +209,14 @@ archive_files() {
 
                 file=$(realpath "${file}")
 
-                archive_file "${path}" "${file}"
+                archive_file "${path}" "${file}" || error_code=1
             done
         else
             debug "Not archiving files as results directory is not valid: ${path}"
         fi
     done
+
+    return "${error_code}"
 }
 
 compress_archives() {
@@ -241,7 +254,7 @@ main() {
 
     dependency_check
 
-    archive_files
+    archive_files || return 1
 
     compress_archives
 }
