@@ -7,3 +7,10 @@ raw
 results-*.json
 
 speedtest.db
+speedtest.db-journal
+speedtest.db-shm
+speedtest.db-wal
+
+*.tar
+*.tar.gz
+.normalized-*.json
