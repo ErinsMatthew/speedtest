@@ -4,15 +4,16 @@ set -o nounset
 
 usage() {
     cat <<EOT 1>&2
-Usage: speedtest.sh [-dh] [-r dir] -c | -o
+Usage: speedtest.sh [-dh] [-f dir] [-r dir] -c | -o
 
 OPTIONS
 =======
 -c        run Cloudflare speed test
 -d        output debug information
+-f dir    use dir as the jq filter directory (default: ./filters)
 -h        show help
 -o        run Ookla speed test
--r dir    use <dir> as output directory
+-r dir    use <dir> as output directory (default: $HOME/results)
 
 EXAMPLES
 ========
@@ -34,8 +35,9 @@ init_globals() {
         [ERRORS_FILE]='' # -r
         [TIMESTAMP]=$(date "+%Y%m%d-%H%M%S")
         [RUN_ID]=$$
-        [RAW_RESULTS_FILE]=''  # -r
-        [RESULTS_FILE]=''      # -r
+        [FILTER_DIR]='./filters'
+        [RAW_RESULTS_FILE]='' # -r
+        [RESULTS_FILE]=''     # -r
         [RESULTS_DB]=''
     )
 }
@@ -70,7 +72,7 @@ process_options() {
 
     [[ $# -eq 0 ]] && usage
 
-    while getopts ":cdhor:" o; do
+    while getopts ":cdf:hor:" o; do
         case "${o}" in
         c)
             if [[ -n ${GLOBALS[SOURCE]} ]]; then
@@ -78,7 +80,7 @@ process_options() {
             else
                 GLOBALS[SOURCE]='Cloudflare'
 
-                GLOBALS[JQ_FILTER]='{ source: "Cloudflare", run_id: $run_id, timestamp: .version.time | todate, ping: .latency_ms.value, download: .["90th_percentile_download_speed"].value, upload: .["90th_percentile_upload_speed"].value }'
+                GLOBALS[JQ_FILTER_FILE]='cloudflare.jq'
 
                 debug "Performing speed test via Cloudflare."
             fi
@@ -90,14 +92,17 @@ process_options() {
             debug "Debug mode turned on."
             ;;
 
+        f)
+            GLOBALS[FILTER_DIR]=${OPTARG}
+            ;;
+
         o)
             if [[ -n ${GLOBALS[SOURCE]} ]]; then
                 usage
             else
                 GLOBALS[SOURCE]='Ookla'
 
-                # shellcheck disable=SC2016
-                GLOBALS[JQ_FILTER]=$(printf '( %s | tonumber ) as $byteToMbit | { source: "Ookla", run_id: $run_id, timestamp: .timestamp, ping: .ping.latency, download: ( .download.bandwidth * $byteToMbit ), upload: ( .upload.bandwidth * $byteToMbit ), server_id: (.server.id | tostring), server_name: .server.name, server_location: .server.location }' "${GLOBALS[BYTE_TO_MEGABIT]}")
+                GLOBALS[JQ_FILTER_FILE]='ookla.jq'
 
                 debug "Performing speed test via Ookla."
             fi
@@ -133,13 +138,32 @@ process_options() {
 }
 
 set_defaults() {
+    local results_dir
+    local filter_file
+
+    results_dir=$(realpath -m "$HOME/results")
+
     if [[ -z ${GLOBALS[ERRORS_FILE]} || -z ${GLOBALS[RAW_RESULTS_FILE]} || -z ${GLOBALS[RESULTS_FILE]} ]]; then
-        set_filenames '/home/speedtest/results'
+        set_filenames "${results_dir}"
     fi
 
     if [[ -z ${GLOBALS[RESULTS_DB]} ]]; then
-        GLOBALS[RESULTS_DB]='/home/speedtest/results/speedtest.db'
+        GLOBALS[RESULTS_DB]="${results_dir}/speedtest.db"
     fi
+
+    if [[ ! -d ${GLOBALS[FILTER_DIR]} ]]; then
+        printf 'Filter directory is not a directory: %s\n' "${GLOBALS[FILTER_DIR]}" >/dev/stderr
+        exit 1
+    else
+        GLOBALS[FILTER_DIR]=$(realpath "${GLOBALS[FILTER_DIR]}")
+    fi
+
+    for filter_file in "${GLOBALS[JQ_FILTER_FILE]}" failure.jq; do
+        if [[ ! -r ${GLOBALS[FILTER_DIR]}/${filter_file} ]]; then
+            printf 'JQ filter is missing or unreadable: %s/%s\n' "${GLOBALS[FILTER_DIR]}" "${filter_file}" >/dev/stderr
+            exit 1
+        fi
+    done
 }
 
 check_for_dependency() {
@@ -208,7 +232,9 @@ run_ookla_speedtest() {
     speedtest --server-id="${server_id}" \
         --format=json \
         --accept-license \
-        --accept-gdpr >"${GLOBALS[RAW_RESULTS_FILE]}" 2>>"${GLOBALS[ERRORS_FILE]}"
+        --accept-gdpr \
+        >"${GLOBALS[RAW_RESULTS_FILE]}" \
+        2>>"${GLOBALS[ERRORS_FILE]}"
 }
 
 run_speedtest() {
@@ -229,11 +255,16 @@ format_response() {
     error_code=$1
 
     if [[ ${error_code} -ne 0 ]]; then
-        # insert zeros if failed
-        echo "{\"source\":\"Script\",\"run_id\":\"${GLOBALS[RUN_ID]}\",\"timestamp\":\"${GLOBALS[TIMESTAMP]}\",\"ping\":null,\"download\":0,\"upload\":0}" >"${GLOBALS[RESULTS_FILE]}"
-    else
-        jq --arg run_id "${GLOBALS[RUN_ID]}" "${GLOBALS[JQ_FILTER]}" "${GLOBALS[RAW_RESULTS_FILE]}" >"${GLOBALS[RESULTS_FILE]}" 2>>"${GLOBALS[ERRORS_FILE]}"
+        GLOBALS[JQ_FILTER_FILE]='failure.jq'
     fi
+
+    jq --arg run_id "${GLOBALS[RUN_ID]}" \
+        --arg multi "${GLOBALS[BYTE_TO_MEGABIT]}" \
+        --arg ts "${GLOBALS[TIMESTAMP]}" \
+        --from-file "${GLOBALS[FILTER_DIR]}/${GLOBALS[JQ_FILTER_FILE]}" \
+        "${GLOBALS[RAW_RESULTS_FILE]}" \
+        >"${GLOBALS[RESULTS_FILE]}" \
+        2>>"${GLOBALS[ERRORS_FILE]}"
 }
 
 main() {
@@ -245,9 +276,9 @@ main() {
 
     process_options "$@"
 
-    set_defaults
-
     dependency_check
+
+    set_defaults
 
     for ((i = 1; i <= GLOBALS[MAX_TRIES]; i++)); do
         run_speedtest

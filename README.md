@@ -66,16 +66,19 @@ Print options and examples for a script:
 ### `speedtest.sh`
 
 ```text
-Usage: speedtest.sh [-dh] [-r dir] -c | -o
+Usage: speedtest.sh [-dh] [-f dir] [-r dir] -c | -o
 
 -c        run the Cloudflare speed test
 -d        output debug information
+-f dir    use dir as the jq filter directory
 -h        show help
 -o        run the Ookla speed test
 -r dir    use dir as the output directory
 ```
 Exactly one of `-c` or `-o` is required. For Ookla, automatic server selection
-excludes rows whose `servers.excluded` value is `Y`.
+excludes rows whose `servers.excluded` value is `Y`. JQ filters default to the
+`./filters/` directory under the current working directory; use `-f` to override
+that path.
 
 ### `process-results.sh`
 
@@ -114,7 +117,7 @@ Usage: update-servers.sh [-dh] [-b file] [-f file]
 ```
 
 When neither `-f` nor piped input is provided, the script runs
-`speedtest --servers`. It defaults to `/home/speedtest/results/speedtest.db`,
+`speedtest --servers`. It defaults to `$HOME/results/speedtest.db`,
 the same database used by `speedtest.sh` when `-r` is omitted. Existing
 `excluded` and `notes` values are preserved during catalog updates.
 
