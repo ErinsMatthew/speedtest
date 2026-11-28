@@ -2,10 +2,14 @@
     "cSpell.words": [
         "cfspeedtest",
         "gdate",
+        "mktemp",
         "Ookla",
+        "realpath",
         "shuf",
         "todate",
-        "tonumber"
+        "tonumber",
+        "upserting",
+        "upserts"
     ],
     "cSpell.ignoreWords": [
         "cdhor",
