@@ -2,9 +2,16 @@
 
 set -o nounset
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+source "${SCRIPT_DIR}/common.sh"
+
 usage() {
+    local status
+
+    status=${1:-0}
+
     cat <<EOT 1>&2
-Usage: archive-results.sh [-dh] [-b file] [-r dir]
+Usage: archive-results.sh [-dh] [-r dir]
 
 OPTIONS
 =======
@@ -20,7 +27,7 @@ $ archive-results.sh -r .
 
 EOT
 
-    exit
+    exit "${status}"
 }
 
 init_globals() {
@@ -32,25 +39,13 @@ init_globals() {
     )
 }
 
-debug() {
-    if [[ ${GLOBALS[DEBUG]} == 'true' ]]; then
-        echo "$@"
-    fi
-}
-
 set_filenames() {
     local results_dir
 
     results_dir=$1
 
-    if [[ -d ${results_dir} ]]; then
-        if ! mkdir -p "${results_dir}/errors" "${results_dir}/processed" "${results_dir}/raw"; then
-            printf 'Unable to create archive directories under %s\n' "${results_dir}" >/dev/stderr
-            exit 1
-        fi
-    else
-        debug "Not making directories as results directory is not valid: ${results_dir}"
-    fi
+    create_directories "${results_dir}" "${results_dir}/errors" \
+        "${results_dir}/processed" "${results_dir}/raw" || exit 1
 
     GLOBALS[PROCESSED_DIR]=${results_dir}/processed
     GLOBALS[RAW_DIR]=${results_dir}/raw
@@ -87,28 +82,33 @@ process_options() {
             set_filenames "${results_dir}"
             ;;
 
-        h | *)
-            usage
+        h)
+            usage 0
+            ;;
+
+        :)
+            printf 'Option -%s requires an argument.\n' "${OPTARG}" >/dev/stderr
+            usage 2
+            ;;
+
+        \?)
+            printf 'Invalid option: -%s\n' "${OPTARG}" >/dev/stderr
+            usage 2
             ;;
         esac
     done
 
     shift $((OPTIND - 1))
+
+    if [[ $# -gt 0 ]]; then
+        printf 'Unexpected argument: %s\n' "$1" >/dev/stderr
+        usage 2
+    fi
 }
 
 set_defaults() {
     if [[ -z ${GLOBALS[ERRORS_FILE]} ]]; then
-        set_filenames '/home/speedtest/results'
-    fi
-}
-
-check_for_dependency() {
-    debug "Checking for dependency '$1'."
-
-    if ! command -v "$1" &>/dev/null; then
-        printf 'Dependency %s is missing.\n' "$1" >/dev/stderr
-
-        exit 1
+        set_filenames "${HOME}/results"
     fi
 }
 
@@ -121,6 +121,7 @@ dependency_check() {
         'date'
         'gzip'
         'gunzip'
+        'install'
         'realpath'
         'rm'
         'tar'
@@ -170,7 +171,7 @@ archive_file() {
             fi
         fi
 
-        if ! tar --append --file "${uncompressed_archive_file}" "${file}"; then
+        if ! tar -r -f "${uncompressed_archive_file}" "${file}"; then
             printf 'Unable to append %s to archive %s\n' "${file}" "${uncompressed_archive_file}" >>"${GLOBALS[ERRORS_FILE]}"
             return 1
         fi
@@ -223,7 +224,9 @@ compress_archives() {
     local paths
     local path
     local file
+    local error_code
 
+    error_code=0
     paths=("${GLOBALS[PROCESSED_DIR]}" "${GLOBALS[RAW_DIR]}")
 
     for path in "${paths[@]}"; do
@@ -237,12 +240,17 @@ compress_archives() {
 
                 file=$(realpath "${file}")
 
-                gzip "${file}"
+                if ! gzip "${file}"; then
+                    printf 'Unable to compress archive: %s\n' "${file}" >>"${GLOBALS[ERRORS_FILE]}"
+                    error_code=1
+                fi
             done
         else
             debug "Not compressing archives as results directory is not valid: ${path}"
         fi
     done
+
+    return "${error_code}"
 }
 
 main() {

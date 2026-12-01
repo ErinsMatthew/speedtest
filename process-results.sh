@@ -2,7 +2,14 @@
 
 set -o nounset
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+source "${SCRIPT_DIR}/common.sh"
+
 usage() {
+    local status
+
+    status=${1:-0}
+
     cat <<EOT 1>&2
 Usage: process-results.sh [-dh] [-b file] [-r dir]
 
@@ -21,7 +28,7 @@ $ process-results.sh -r .
 
 EOT
 
-    exit
+    exit "${status}"
 }
 
 init_globals() {
@@ -35,25 +42,13 @@ init_globals() {
     )
 }
 
-debug() {
-    if [[ ${GLOBALS[DEBUG]} == 'true' ]]; then
-        echo "$@"
-    fi
-}
-
 set_filenames() {
     local results_dir
 
     results_dir=$1
 
-    if [[ -d ${results_dir} ]]; then
-        if ! mkdir -p "${results_dir}/errors" "${results_dir}/processed"; then
-            printf 'Unable to create processing directories under %s\n' "${results_dir}" >/dev/stderr
-            exit 1
-        fi
-    else
-        debug "Not making directories as results directory is not valid: ${results_dir}"
-    fi
+    create_directories "${results_dir}" "${results_dir}/errors" \
+        "${results_dir}/processed" "${results_dir}/results" || exit 1
 
     GLOBALS[RESULTS_DIR]=${results_dir}
     GLOBALS[PROCESSED_DIR]=${results_dir}/processed
@@ -96,32 +91,37 @@ process_options() {
             set_filenames "${results_dir}"
             ;;
 
-        h | *)
-            usage
+        h)
+            usage 0
+            ;;
+
+        :)
+            printf 'Option -%s requires an argument.\n' "${OPTARG}" >/dev/stderr
+            usage 2
+            ;;
+
+        \?)
+            printf 'Invalid option: -%s\n' "${OPTARG}" >/dev/stderr
+            usage 2
             ;;
         esac
     done
 
     shift $((OPTIND - 1))
+
+    if [[ $# -gt 0 ]]; then
+        printf 'Unexpected argument: %s\n' "$1" >/dev/stderr
+        usage 2
+    fi
 }
 
 set_defaults() {
     if [[ -z ${GLOBALS[ERRORS_FILE]} ]]; then
-        set_filenames '/home/speedtest/results'
+        set_filenames "${HOME}/results"
     fi
 
     if [[ -z ${GLOBALS[RESULTS_DB]} ]]; then
         GLOBALS[RESULTS_DB]="${GLOBALS[RESULTS_DIR]}/speedtest.db"
-    fi
-}
-
-check_for_dependency() {
-    debug "Checking for dependency '$1'."
-
-    if ! command -v "$1" &>/dev/null; then
-        printf 'Dependency %s is missing.\n' "$1" >/dev/stderr
-
-        exit 1
     fi
 }
 
@@ -130,12 +130,12 @@ dependency_check() {
 
     local -a dependencies=(
         'cat'
+        'install'
         'jq'
         'mktemp'
         'mv'
         'realpath'
         'rm'
-        'sqlite-utils'
         'sqlite3'
     )
 
@@ -155,10 +155,10 @@ initialize_database() {
     local server_location_legacy
     local run_id_value
 
-    has_sources=$(sqlite3 "${GLOBALS[RESULTS_DB]}" "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources';" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
+    has_sources=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources';" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
 
     if [[ -z ${has_sources} ]]; then
-        if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<'SQL'
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<'SQL'
 .bail on
 CREATE TABLE sources (
     source_id INTEGER PRIMARY KEY,
@@ -171,7 +171,7 @@ SQL
         fi
     fi
 
-    result_columns=$(sqlite3 "${GLOBALS[RESULTS_DB]}" "SELECT group_concat(name, char(10)) FROM pragma_table_info('results');" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
+    result_columns=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" "SELECT group_concat(name, char(10)) FROM pragma_table_info('results');" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
     result_columns=$'\n'${result_columns}$'\n'
 
     if [[ ${result_columns} == *$'\nsource\n'* ]]; then
@@ -188,7 +188,7 @@ SQL
             run_id_value='r.run_id'
         fi
 
-        if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<SQL
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<SQL
 .bail on
 PRAGMA foreign_keys=OFF;
 BEGIN IMMEDIATE;
@@ -238,7 +238,7 @@ SQL
             return 1
         fi
     elif [[ ${result_columns} == $'\n\n' ]]; then
-        if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<'SQL'
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<'SQL'
 .bail on
 CREATE TABLE results (
     timestamp TEXT,
@@ -259,10 +259,10 @@ SQL
         fi
     fi
 
-    result_columns=$(sqlite3 "${GLOBALS[RESULTS_DB]}" "SELECT group_concat(name, char(10)) FROM pragma_table_info('results');" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
+    result_columns=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" "SELECT group_concat(name, char(10)) FROM pragma_table_info('results');" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
     result_columns=$'\n'${result_columns}$'\n'
     if [[ ${result_columns} != *$'\nrun_id\n'* ]]; then
-        if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<'SQL'
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<'SQL'
 .bail on
 BEGIN IMMEDIATE;
 ALTER TABLE results ADD COLUMN run_id TEXT NOT NULL DEFAULT '';
@@ -276,7 +276,7 @@ SQL
         fi
     fi
 
-    if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<'SQL'
+    if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<'SQL'
 .bail on
 CREATE TABLE IF NOT EXISTS servers (
     server_id TEXT PRIMARY KEY,
@@ -286,6 +286,7 @@ CREATE TABLE IF NOT EXISTS servers (
     server_country TEXT,
     excluded TEXT NOT NULL DEFAULT 'N' CHECK (excluded IN ('Y', 'N')),
     notes TEXT,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     FOREIGN KEY (source_id) REFERENCES sources(source_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS servers_source_name_location
@@ -296,7 +297,12 @@ SQL
         return 1
     fi
 
-    result_columns=$(sqlite3 "${GLOBALS[RESULTS_DB]}" "SELECT group_concat(name, char(10)) FROM pragma_table_info('results');" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
+    if ! ensure_server_active_column "${GLOBALS[RESULTS_DB]}"; then
+        printf 'Unable to add active status to servers in %s\n' "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
+        return 1
+    fi
+
+    result_columns=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" "SELECT group_concat(name, char(10)) FROM pragma_table_info('results');" 2>>"${GLOBALS[ERRORS_FILE]}") || return 1
     result_columns=$'\n'${result_columns}$'\n'
 
     if [[ ${result_columns} == *$'\nserver_name\n'* ]]; then
@@ -313,7 +319,7 @@ SQL
             server_location_legacy='server_location'
         fi
 
-        if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<SQL
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<SQL
 .bail on
 PRAGMA foreign_keys=OFF;
 BEGIN IMMEDIATE;
@@ -387,7 +393,7 @@ SQL
         fi
     fi
 
-    if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<'SQL'
+    if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<'SQL'
 .bail on
 CREATE TABLE IF NOT EXISTS missing_period (
     timestamp TEXT PRIMARY KEY
@@ -407,10 +413,12 @@ process_file() {
     local server_name
     local server_location
     local run_id
+    local server_exists
     local escaped_source_name
     local escaped_server_name
     local escaped_server_location
     local normalized_file
+    local insert_statement
 
     file=$1
 
@@ -428,13 +436,13 @@ process_file() {
         fi
 
         escaped_source_name=${source_name//\'/\'\'}
-        if ! sqlite3 "${GLOBALS[RESULTS_DB]}" \
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" \
             "INSERT OR IGNORE INTO sources (source_name) VALUES ('${escaped_source_name}');" 2>>"${GLOBALS[ERRORS_FILE]}"; then
             printf 'Unable to insert source %s into %s\n' "${source_name}" "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
             return 1
         fi
 
-        if ! source_id=$(sqlite3 "${GLOBALS[RESULTS_DB]}" \
+        if ! source_id=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" \
             "SELECT source_id FROM sources WHERE source_name = '${escaped_source_name}';" 2>>"${GLOBALS[ERRORS_FILE]}") || [[ -z ${source_id} ]]; then
             printf 'Unable to resolve source %s in %s\n' "${source_name}" "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
             return 1
@@ -451,7 +459,7 @@ process_file() {
         if [[ -n ${server_id} && -n ${server_name} && -n ${server_location} ]]; then
             escaped_server_name=${server_name//\'/\'\'}
             escaped_server_location=${server_location//\'/\'\'}
-            if ! sqlite3 "${GLOBALS[RESULTS_DB]}" <<SQL
+            if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<SQL
 INSERT INTO servers
     (server_id, source_id, server_name, server_location)
 VALUES
@@ -468,9 +476,19 @@ SQL
         elif [[ -n ${server_name} && -n ${server_location} ]]; then
             escaped_server_name=${server_name//\'/\'\'}
             escaped_server_location=${server_location//\'/\'\'}
-            if ! server_id=$(sqlite3 "${GLOBALS[RESULTS_DB]}" \
+            if ! server_id=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" \
                 "SELECT server_id FROM servers WHERE source_id=${source_id} AND server_name='${escaped_server_name}' AND server_location='${escaped_server_location}' LIMIT 1;" 2>>"${GLOBALS[ERRORS_FILE]}"); then
                 printf 'Unable to resolve server %s (%s) in %s\n' "${server_name}" "${server_location}" "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
+                return 1
+            fi
+        elif [[ -n ${server_id} ]]; then
+            if ! server_exists=$(sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" \
+                "SELECT COUNT(*) FROM servers WHERE server_id='${server_id//\'/\'\'}' AND source_id=${source_id};" 2>>"${GLOBALS[ERRORS_FILE]}"); then
+                printf 'Unable to verify server %s in %s\n' "${server_id}" "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
+                return 1
+            fi
+            if [[ ${server_exists} -ne 1 ]]; then
+                printf 'Server %s is not present in %s and has no metadata to add it\n' "${server_id}" "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
                 return 1
             fi
         fi
@@ -490,7 +508,33 @@ SQL
             return 1
         fi
 
-        if ! sqlite-utils upsert "${GLOBALS[RESULTS_DB]}" results "${normalized_file}" --pk=timestamp --pk=source_id --pk=run_id 2>>"${GLOBALS[ERRORS_FILE]}"; then
+        if ! insert_statement=$(jq -r '
+            def sql_literal:
+                if . == null then "NULL"
+                elif type == "number" then tostring
+                elif type == "string" then "\u0027" + gsub("\u0027"; "\u0027\u0027") + "\u0027"
+                else error("unsupported SQLite value type")
+                end;
+            if (.timestamp | type) != "string" then error("timestamp must be a string")
+            elif (.source_id | type) != "number" then error("source_id must be a number")
+            elif (.run_id | type) != "string" then error("run_id must be a string")
+            elif any([.ping, .download, .upload][]; . != null and (type != "number")) then error("metrics must be numbers or null")
+            elif .server_id != null and (.server_id | type) != "string" then error("server_id must be a string or null")
+            else
+                "INSERT INTO results (timestamp, ping, download, upload, source_id, run_id, server_id) VALUES (" +
+                ([.timestamp, .ping, .download, .upload, .source_id, .run_id, .server_id] |
+                 map(sql_literal) | join(", ")) +
+                ") ON CONFLICT(timestamp, source_id, run_id) DO UPDATE SET " +
+                "ping=excluded.ping, download=excluded.download, upload=excluded.upload, " +
+                "server_id=excluded.server_id;"
+            end
+        ' "${normalized_file}" 2>>"${GLOBALS[ERRORS_FILE]}"); then
+            printf 'Unable to create SQLite statement for result %s\n' "${file}" >>"${GLOBALS[ERRORS_FILE]}"
+            rm -f "${normalized_file}"
+            return 1
+        fi
+
+        if ! sqlite3_with_foreign_keys "${GLOBALS[RESULTS_DB]}" <<<"${insert_statement}" 2>>"${GLOBALS[ERRORS_FILE]}"; then
             printf 'Unable to import result %s into %s\n' "${file}" "${GLOBALS[RESULTS_DB]}" >>"${GLOBALS[ERRORS_FILE]}"
             rm -f "${normalized_file}"
             return 1
@@ -513,20 +557,23 @@ SQL
 process_files() {
     if [[ -d ${GLOBALS[RESULTS_DIR]} ]]; then
         local file
+        local input_dir
         local error_code
 
         error_code=0
 
-        for file in "${GLOBALS[RESULTS_DIR]}"/*.json; do
-            if [[ ! -e ${file} ]]; then
-                debug "Skipping missing file ${file}."
+        for input_dir in "${GLOBALS[RESULTS_DIR]}" "${GLOBALS[RESULTS_DIR]}/results"; do
+            for file in "${input_dir}"/*.json; do
+                if [[ ! -e ${file} ]]; then
+                    debug "Skipping missing file ${file}."
 
-                continue
-            fi
+                    continue
+                fi
 
-            file=$(realpath "${file}")
+                file=$(realpath "${file}")
 
-            process_file "${file}" || error_code=1
+                process_file "${file}" || error_code=1
+            done
         done
 
         return "${error_code}"

@@ -7,7 +7,7 @@
   ping: .ping.latency,
   download: ( .download.bandwidth * ( $multi | tonumber ) ),
   upload: ( .upload.bandwidth * ( $multi | tonumber ) ),
-  server_id: (.server.id | tostring),
+  server_id: (if .server.id == null then null else (.server.id | tostring) end),
   server_name: .server.name,
   server_location: .server.location
 }

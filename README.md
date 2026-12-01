@@ -10,13 +10,42 @@ from Ookla and Cloudflare.
 2. `process-results.sh` imports normalized JSON files into a SQLite database.
 3. `archive-results.sh` moves old processed and raw JSON files into monthly,
    gzip-compressed tar archives.
-4. `update-servers.sh` refreshes the Ookla server catalog used by the database.
+4. `update-servers.sh` refreshes the active Ookla server catalog used by the
+   database.
 
 The runner scripts combine steps 1 and 2:
 
 - `run-and-process-speedtest.sh` runs Ookla, excluding servers marked `Y` in the
   `servers` table.
 - `run-and-process-cloudflare-speedtest.sh` runs Cloudflare.
+
+```mermaid
+flowchart LR
+    wrapper["Run-and-process wrapper"] --> test["speedtest.sh"]
+    manual["Manual invocation"] --> test
+    test --> provider["Ookla or Cloudflare"]
+    provider -->|raw response| raw["raw/*.json"]
+    raw --> filter["Provider jq filter"]
+    test -->|failed test| failure["failure.jq"]
+    filter --> normalized["results/*.json"]
+    failure --> normalized
+    normalized --> processor["process-results.sh"]
+    processor --> database[("speedtest.db")]
+    processor --> processed["processed/*.json"]
+    raw --> archive["archive-results.sh"]
+    processed --> archive
+    archive --> bundles["Monthly .tar.gz archives"]
+    server_list["Ookla --servers output"] --> updater["update-servers.sh"]
+    updater --> database
+```
+
+`update-servers.sh` refreshes the Ookla catalog independently of test runs.
+Initialize it before the first automated Ookla test so a selectable server is
+available:
+
+```sh
+./update-servers.sh
+```
 
 ## Usage
 
@@ -61,6 +90,41 @@ Print options and examples for a script:
 ./speedtest.sh -h
 ./process-results.sh -h
 ./archive-results.sh -h
+./deploy.sh -h
+```
+
+### Deployment
+
+From the repository root, deploy shell scripts and jq filters to the Pi:
+
+```sh
+./deploy.sh
+```
+
+By default, deployment uses `~/.ssh/id_speedtest` and connects to
+`speedtest@pihole`. Override either setting with `-i key` or `-t user@host`;
+the `SPEEDTEST_SSH_KEY` and `SPEEDTEST_TARGET` environment variables can also
+set defaults. The script creates `~/bin` and `~/filters` remotely with mode
+`0755`, then rsyncs the operational shell scripts (not `deploy.sh`) and
+`filters/*.jq` without deleting other files.
+
+Use `-s` if remote directory ownership needs to be corrected with sudo, and
+`-r` to refresh the Ookla server catalog after deploying:
+
+```sh
+./deploy.sh -i ~/.ssh/id_speedtest -t speedtest@pihole -r
+```
+
+The deployment flow prepares the remote directories before copying files:
+
+```mermaid
+flowchart LR
+    deploy["deploy.sh"] --> ssh["SSH: install ~/bin and ~/filters"]
+    ssh --> rsync["Rsync shell scripts and jq filters"]
+    rsync --> refresh{"-r specified?"}
+    refresh -->|yes| update["Run update-servers.sh remotely"]
+    refresh -->|no| done["Deployment complete"]
+    update --> done
 ```
 
 ### `speedtest.sh`
@@ -79,6 +143,8 @@ Exactly one of `-c` or `-o` is required. For Ookla, automatic server selection
 excludes rows whose `servers.excluded` value is `Y`. JQ filters default to the
 `./filters/` directory under the current working directory; use `-f` to override
 that path.
+When `-r` is supplied, it changes the output directory only; the Ookla server
+catalog database remains `$HOME/results/speedtest.db`.
 
 ### `process-results.sh`
 
@@ -119,7 +185,9 @@ Usage: update-servers.sh [-dh] [-b file] [-f file]
 When neither `-f` nor piped input is provided, the script runs
 `speedtest --servers`. It defaults to `$HOME/results/speedtest.db`,
 the same database used by `speedtest.sh` when `-r` is omitted. Existing
-`excluded` and `notes` values are preserved during catalog updates.
+`excluded` and `notes` values are preserved during catalog updates. Servers
+missing from a successful refresh are marked inactive and are not selected for
+automated Ookla tests.
 
 ## Directory layout
 
@@ -127,7 +195,8 @@ Given a results directory, the scripts use these paths:
 
 ```text
 <results>/
-  results-YYYYMMDD-HHMMSS-PID.json
+  results/
+    results-YYYYMMDD-HHMMSS-PID.json
   speedtest.db
   errors/
     speedtest.txt
@@ -139,18 +208,64 @@ Given a results directory, the scripts use these paths:
     results-YYYYMMDD-HHMMSS-PID.json
 ```
 
-- Normalized result JSON is written directly under the results directory.
+- Normalized result JSON is written under `results/`. For compatibility,
+  `process-results.sh` also imports legacy JSON files in the results-directory
+  root.
 - Raw provider JSON is written under `raw/`.
 - Successfully imported JSON files are moved to `processed/`.
 - Empty files are removed and logged rather than imported.
 - Files in `processed/` and `raw/` are archived by year and month as
   `YYYY-MM.tar.gz`.
 
+The scripts create required output subdirectories on each run; no separate
+one-time setup is needed for the default `$HOME/results` directory. A custom
+results directory passed with `-r` must already exist. Keep `common.sh` beside
+the shell scripts; it provides shared debugging, dependency checks, directory
+creation, and SQLite helpers.
+
 ## SQLite database
 
 The database contains `sources`, `servers`, `results`, and `missing_period`
 tables. `results.source_id` references `sources.source_id`, and
 `results.server_id` references `servers.server_id`.
+
+```mermaid
+erDiagram
+    SOURCES ||--o{ SERVERS : provides
+    SOURCES o|--o{ RESULTS : identifies
+    SERVERS o|--o{ RESULTS : serves
+
+    SOURCES {
+        INTEGER source_id PK
+        TEXT source_name UK
+    }
+    SERVERS {
+        TEXT server_id PK
+        INTEGER source_id FK
+        TEXT server_name
+        TEXT server_location
+        TEXT server_country
+        TEXT excluded
+        TEXT notes
+        INTEGER active
+    }
+    RESULTS {
+        TEXT timestamp
+        FLOAT ping
+        FLOAT download
+        FLOAT upload
+        INTEGER source_id FK
+        TEXT run_id
+        TEXT server_id FK
+    }
+    MISSING_PERIOD {
+        TEXT timestamp PK
+    }
+```
+
+Script-managed SQLite writes enable foreign-key enforcement. Existing database
+rows are not retroactively checked when enforcement is enabled; inspect them
+with `PRAGMA foreign_key_check;` if the database predates this behavior.
 
 ### `sources`
 
@@ -178,6 +293,8 @@ CREATE TABLE servers (
     excluded TEXT NOT NULL DEFAULT 'N'
         CHECK (excluded IN ('Y', 'N')),
     notes TEXT,
+    active INTEGER NOT NULL DEFAULT 1
+        CHECK (active IN (0, 1)),
     FOREIGN KEY (source_id) REFERENCES sources(source_id)
 );
 
@@ -194,6 +311,7 @@ CREATE UNIQUE INDEX servers_source_name_location
 | `server_country` | `TEXT` | Server country. |
 | `excluded` | `TEXT` | `Y` when the server should be excluded, otherwise `N`. |
 | `notes` | `TEXT` | Optional reason or operational note for an excluded server. |
+| `active` | `INTEGER` | `1` when present in the latest successful server refresh; only active Ookla rows are selected. |
 
 For example, exclude an Ookla server and document why:
 
@@ -329,7 +447,7 @@ intact.
 ## Dependencies
 
 - `awk` - text processing
-- `cat`, `mkdir`, `mv`, `rm`, `tar` - usually pre-installed
+- `cat`, `install`, `mv`, `rm`, `tar` - usually pre-installed
 - `cfspeedtest` - Cloudflare speed test CLI
 - `gpg` - optional; GNU Privacy Guard
 - `gzip` and `gunzip` - archive compression
@@ -337,14 +455,13 @@ intact.
 - `realpath` - GNU or compatible implementation
 - `mktemp` - temporary file creation
 - `sqlite3` - SQLite schema initialization, source lookup, and server catalog updates
-- `sqlite-utils` - SQLite database import/upsert
+- `ssh` and `rsync` - deployment
 - `speedtest` - Ookla speed test CLI and live server-list source
 - GNU `date` - archive month/year extraction
 
-On macOS, GNU `date` can be installed with Homebrew coreutils and `sqlite-utils`
-can be installed with its Homebrew package. Some macOS distributions name GNU
-tools with a `g` prefix; the scripts expect `date`, `realpath`, and the
-existing command names to be available on `PATH`.
+On macOS, GNU `date` can be installed with Homebrew coreutils. Some macOS
+distributions name GNU tools with a `g` prefix; the scripts expect `date`,
+`realpath`, and the existing command names to be available on `PATH`.
 
 ## Platform support
 
