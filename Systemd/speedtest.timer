@@ -1,0 +1,11 @@
+[Unit]
+Description=Run an Ookla speed test hourly at minute 12
+
+[Timer]
+OnCalendar=*-*-* *:12:00
+AccuracySec=1s
+Persistent=true
+Unit=speedtest.service
+
+[Install]
+WantedBy=timers.target

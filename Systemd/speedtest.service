@@ -1,0 +1,9 @@
+[Unit]
+Description=Run and process an Ookla speed test
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment=HOME=%h
+Environment=PATH=%h/bin:%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/bin/run-and-process-speedtest.sh

@@ -108,11 +108,12 @@ set defaults. The script creates `~/bin` and `~/filters` remotely with mode
 `0755`, then rsyncs the operational shell scripts (not `deploy.sh`) and
 `filters/*.jq` without deleting other files.
 
-Use `-s` if remote directory ownership needs to be corrected with sudo, and
-`-r` to refresh the Ookla server catalog after deploying:
+Use `-s` if remote directory ownership needs to be corrected with sudo, `-r`
+to refresh the Ookla server catalog, and `-u` to install and enable the
+systemd timer:
 
 ```sh
-./deploy.sh -i ~/.ssh/id_speedtest -t speedtest@pihole -r
+./deploy.sh -i ~/.ssh/id_speedtest -t speedtest@pihole -r -u
 ```
 
 The deployment flow prepares the remote directories before copying files:
@@ -125,6 +126,33 @@ flowchart LR
     refresh -->|yes| update["Run update-servers.sh remotely"]
     refresh -->|no| done["Deployment complete"]
     update --> done
+```
+
+### Hourly systemd timer
+
+`Systemd/speedtest.timer` runs the Ookla runner at 12 minutes past every hour
+in the system's local time. Its paired oneshot service runs from the user's
+home directory so `./filters` resolves to `~/filters`. By default, `deploy.sh`
+does not install the systemd units. Pass `-u` to copy them to
+`~/.config/systemd/user/`, reload the user systemd manager, and enable and
+start the timer:
+
+```sh
+./deploy.sh -u
+```
+
+To keep it running while the `speedtest` user is logged out, enable lingering
+once with an account that can use sudo:
+
+```sh
+sudo loginctl enable-linger speedtest
+```
+
+Check the schedule and service log with:
+
+```sh
+systemctl --user list-timers speedtest.timer
+journalctl --user -u speedtest.service
 ```
 
 ### `speedtest.sh`
