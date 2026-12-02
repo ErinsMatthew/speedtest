@@ -3,6 +3,7 @@
         "cfspeedtest",
         "gdate",
         "mktemp",
+        "oneshot",
         "Ookla",
         "pihole",
         "realpath",

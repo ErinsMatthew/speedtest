@@ -11,7 +11,7 @@ usage() {
     status=${1:-0}
 
     cat <<EOT 1>&2
-Usage: update-servers.sh [-dh] [-b file] [-f file]
+Usage: update-ookla-servers.sh [-dh] [-b file] [-f file]
 
 OPTIONS
 =======
@@ -22,7 +22,7 @@ OPTIONS
 
 EXAMPLES
 ========
-speedtest --servers | update-servers.sh
+speedtest --servers | update-ookla-servers.sh
 $0 -f servers.txt -b /path/to/speedtest.db
 EOT
 

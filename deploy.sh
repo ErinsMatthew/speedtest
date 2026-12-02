@@ -17,7 +17,7 @@ OPTIONS
 -r        refresh the Ookla server catalog after deployment
 -s        use sudo to set remote directory ownership and permissions
 -t target SSH target (default: speedtest@pihole)
--u        install and enable the systemd speedtest timer
+-u        install and enable systemd speedtest timers
 EOT
 
     exit "${status}"
@@ -167,15 +167,16 @@ main() {
         fi
 
         if ! ssh "${ssh_options[@]}" "${target}" \
-            'systemctl --user daemon-reload && systemctl --user enable --now speedtest.timer'; then
-            printf 'Scripts were deployed, but the systemd timer could not be enabled on %s\n' \
+            'systemctl --user daemon-reload &&
+             systemctl --user enable --now ookla-speedtest.timer update-ookla-servers.timer'; then
+            printf 'Scripts were deployed, but systemd timers could not be enabled on %s\n' \
                 "${target}" >/dev/stderr
             return 1
         fi
     fi
 
     if [[ ${refresh_servers} == true ]]; then
-        if ! ssh -i "${ssh_key}" "${target}" '"$HOME/bin/update-servers.sh"'; then
+        if ! ssh -i "${ssh_key}" "${target}" '"$HOME/bin/update-ookla-servers.sh"'; then
             printf 'Deployment succeeded, but the server catalog refresh failed on %s\n' "${target}" >/dev/stderr
             return 1
         fi

@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the Ookla speed test server catalog daily
+
+[Timer]
+OnCalendar=daily
+AccuracySec=1s
+Persistent=true
+Unit=update-ookla-servers.service
+
+[Install]
+WantedBy=timers.target

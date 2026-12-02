@@ -10,8 +10,8 @@ from Ookla and Cloudflare.
 2. `process-results.sh` imports normalized JSON files into a SQLite database.
 3. `archive-results.sh` moves old processed and raw JSON files into monthly,
    gzip-compressed tar archives.
-4. `update-servers.sh` refreshes the active Ookla server catalog used by the
-   database.
+4. `update-ookla-servers.sh` refreshes the active Ookla server catalog used by
+   the database.
 
 The runner scripts combine steps 1 and 2:
 
@@ -35,16 +35,16 @@ flowchart LR
     raw --> archive["archive-results.sh"]
     processed --> archive
     archive --> bundles["Monthly .tar.gz archives"]
-    server_list["Ookla --servers output"] --> updater["update-servers.sh"]
+    server_list["Ookla --servers output"] --> updater["update-ookla-servers.sh"]
     updater --> database
 ```
 
-`update-servers.sh` refreshes the Ookla catalog independently of test runs.
-Initialize it before the first automated Ookla test so a selectable server is
-available:
+`update-ookla-servers.sh` refreshes the Ookla catalog independently of test
+runs. Initialize it before the first automated Ookla test so a selectable
+server is available:
 
 ```sh
-./update-servers.sh
+./update-ookla-servers.sh
 ```
 
 ## Usage
@@ -77,11 +77,11 @@ Archive processed and raw result files:
 Refresh the Ookla server table using the live server list:
 
 ```sh
-./update-servers.sh -b /path/to/speedtest.db
+./update-ookla-servers.sh -b /path/to/speedtest.db
 
 # Or provide captured output instead
-speedtest --servers | ./update-servers.sh -b /path/to/speedtest.db
-./update-servers.sh -f servers.txt -b /path/to/speedtest.db
+speedtest --servers | ./update-ookla-servers.sh -b /path/to/speedtest.db
+./update-ookla-servers.sh -f servers.txt -b /path/to/speedtest.db
 ```
 
 Print options and examples for a script:
@@ -110,7 +110,7 @@ set defaults. The script creates `~/bin` and `~/filters` remotely with mode
 
 Use `-s` if remote directory ownership needs to be corrected with sudo, `-r`
 to refresh the Ookla server catalog, and `-u` to install and enable the
-systemd timer:
+systemd timers:
 
 ```sh
 ./deploy.sh -i ~/.ssh/id_speedtest -t speedtest@pihole -r -u
@@ -123,26 +123,29 @@ flowchart LR
     deploy["deploy.sh"] --> ssh["SSH: install ~/bin and ~/filters"]
     ssh --> rsync["Rsync shell scripts and jq filters"]
     rsync --> refresh{"-r specified?"}
-    refresh -->|yes| update["Run update-servers.sh remotely"]
+    refresh -->|yes| update["Run update-ookla-servers.sh remotely"]
     refresh -->|no| done["Deployment complete"]
     update --> done
 ```
 
-### Hourly systemd timer
+### Systemd timers
 
-`Systemd/speedtest.timer` runs the Ookla runner at 12 minutes past every hour
-in the system's local time. Its paired oneshot service runs from the user's
-home directory so `./filters` resolves to `~/filters`. By default, `deploy.sh`
-does not install the systemd units. Pass `-u` to copy them to
-`~/.config/systemd/user/`, reload the user systemd manager, and enable and
-start the timer:
+`Systemd/ookla-speedtest.timer` runs the Ookla runner at 12 minutes past every
+hour in the system's local time. Its paired oneshot service runs from the
+user's home directory so `./filters` resolves to `~/filters`.
+`Systemd/update-ookla-servers.timer` runs `update-ookla-servers.sh` once a day
+at midnight in the system's local time.
+
+By default, `deploy.sh` does not install the systemd units. Pass `-u` to copy
+them to `~/.config/systemd/user/`, reload the user systemd manager, and enable
+and start both timers:
 
 ```sh
 ./deploy.sh -u
 ```
 
-To keep it running while the `speedtest` user is logged out, enable lingering
-once with an account that can use sudo:
+To keep the timers running while the `speedtest` user is logged out, enable
+lingering once with an account that can use sudo:
 
 ```sh
 sudo loginctl enable-linger speedtest
@@ -151,8 +154,10 @@ sudo loginctl enable-linger speedtest
 Check the schedule and service log with:
 
 ```sh
-systemctl --user list-timers speedtest.timer
-journalctl --user -u speedtest.service
+systemctl --user list-timers ookla-speedtest.timer
+systemctl --user list-timers update-ookla-servers.timer
+journalctl --user -u ookla-speedtest.service
+journalctl --user -u update-ookla-servers.service
 ```
 
 ### `speedtest.sh`
@@ -199,10 +204,10 @@ Usage: archive-results.sh [-dh] [-r dir]
 -r dir    use dir as the results directory
 ```
 
-### `update-servers.sh`
+### `update-ookla-servers.sh`
 
 ```text
-Usage: update-servers.sh [-dh] [-b file] [-f file]
+Usage: update-ookla-servers.sh [-dh] [-b file] [-f file]
 
 -b file   use file as the SQLite database
 -d        output debug information
