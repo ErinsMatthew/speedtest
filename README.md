@@ -35,7 +35,7 @@ flowchart LR
     raw --> archive["archive-results.sh"]
     processed --> archive
     archive --> bundles["Monthly .tar.gz archives"]
-    server_list["Ookla --servers output"] --> updater["update-ookla-servers.sh"]
+    server_list["Ookla JSON server list"] --> updater["update-ookla-servers.sh"]
     updater --> database
 ```
 
@@ -80,8 +80,8 @@ Refresh the Ookla server table using the live server list:
 ./update-ookla-servers.sh -b /path/to/speedtest.db
 
 # Or provide captured output instead
-speedtest --servers | ./update-ookla-servers.sh -b /path/to/speedtest.db
-./update-ookla-servers.sh -f servers.txt -b /path/to/speedtest.db
+speedtest --servers --format=json | ./update-ookla-servers.sh -b /path/to/speedtest.db
+./update-ookla-servers.sh -f servers.json -b /path/to/speedtest.db
 ```
 
 Print options and examples for a script:
@@ -211,13 +211,15 @@ Usage: update-ookla-servers.sh [-dh] [-b file] [-f file]
 
 -b file   use file as the SQLite database
 -d        output debug information
--f file   read speedtest --servers output from file
+-f file   read speedtest --servers --format=json output from file
 -h        show help
 ```
 
-When neither `-f` nor piped input is provided, the script runs
-`speedtest --servers`. It defaults to `$HOME/results/speedtest.db`,
-the same database used by `speedtest.sh` when `-r` is omitted. Existing
+The input must be the JSON server list from
+`speedtest --servers --format=json`. When neither `-f` nor piped input is
+provided, the script runs that command itself. It defaults to
+`$HOME/results/speedtest.db`, the same database used by `speedtest.sh` when
+`-r` is omitted. Existing
 `excluded` and `notes` values are preserved during catalog updates. Servers
 missing from a successful refresh are marked inactive and are not selected for
 automated Ookla tests.

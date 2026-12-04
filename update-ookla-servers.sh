@@ -17,13 +17,13 @@ OPTIONS
 =======
 -b file   use <file> as SQLite database
 -d        output debug information
--f file   read speedtest --servers output from <file>
+-f file   read speedtest --servers --format=json output from <file>
 -h        show help
 
 EXAMPLES
 ========
-speedtest --servers | update-ookla-servers.sh
-$0 -f servers.txt -b /path/to/speedtest.db
+speedtest --servers --format=json | update-ookla-servers.sh
+$0 -f servers.json -b /path/to/speedtest.db
 EOT
 
     exit "${status}"
@@ -94,7 +94,7 @@ cleanup() {
 dependency_check() {
     local dependency
 
-    for dependency in cat awk install mktemp sqlite3; do
+    for dependency in cat install jq mktemp sqlite3; do
         check_for_dependency "${dependency}"
     done
 
@@ -115,7 +115,7 @@ collect_input() {
     elif [[ -p /dev/stdin ]]; then
         cat >"${GLOBALS[TMP]}"
     else
-        if ! speedtest --servers >"${GLOBALS[TMP]}" 2>&1; then
+        if ! speedtest --servers --format=json >"${GLOBALS[TMP]}" 2>&1; then
             printf 'Unable to retrieve the Ookla server list.\n' >/dev/stderr
             return 1
         fi
@@ -152,42 +152,25 @@ SQL
 }
 
 parse_servers() {
-    awk '
-        /^[[:space:]]*[0-9]+[[:space:]]/ {
-            line=$0
-            sub(/^[[:space:]]*/, "", line)
-            split(line, first, /[[:space:]]+/)
-            id=first[1]
+    jq -r '
+        def valid_text:
+            type == "string" and length > 0 and
+            (explode | all(.[]; . >= 32 and . != 127));
 
-            sub(/^[0-9]+[[:space:]]+/, "", line)
-            n=split(line, parts, /[[:space:]][[:space:]]+/)
-            name=""
-            location=""
-            country=""
-
-            if (n >= 3) {
-                name=parts[1]
-                location=parts[2]
-                country=parts[3]
-                for (i=4; i<=n; i++) country=country " " parts[i]
-            } else if (n == 2) {
-                country=parts[2]
-
-                if (parts[1] ~ /^Arkansas Research and Education Optical Network /) {
-                    name="Arkansas Research and Education Optical Network"
-                    location=substr(parts[1], length(name) + 2)
-                } else if (parts[1] ~ /^Lake Region Technology & Communications /) {
-                    name="Lake Region Technology & Communications"
-                    location=substr(parts[1], length(name) + 2)
-                }
-            }
-
-            if (name != "" && location != "" && country != "") {
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", location)
-                printf "%s\t%s\t%s\t%s\n", id, name, location, country
-            }
-        }
+        if .type != "serverList" or (.servers | type) != "array" then
+            error("expected an Ookla serverList JSON object")
+        elif (all(.servers[];
+            (.id | type == "number" and . > 0 and floor == .) and
+            (.name | valid_text) and
+            (.location | valid_text) and
+            (.country | valid_text)
+        ) | not) then
+            error("server entries must have a positive numeric id and non-empty text fields")
+        else
+            .servers[] |
+            [(.id | tostring), .name, .location, .country] |
+            @tsv
+        end
     ' "${GLOBALS[TMP]}"
 }
 
@@ -210,7 +193,12 @@ upsert_servers() {
         return 1
     fi
 
-    if ! parsed_servers=$(parse_servers) || [[ -z ${parsed_servers} ]]; then
+    if ! parsed_servers=$(parse_servers); then
+        printf 'Unable to parse Ookla JSON server-list input.\n' >/dev/stderr
+        return 1
+    fi
+
+    if [[ -z ${parsed_servers} ]]; then
         printf 'No valid server entries found in the server-list input.\n' >/dev/stderr
         return 1
     fi
